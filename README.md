@@ -10,13 +10,11 @@
 [![Any LLM via LiteLLM](https://img.shields.io/badge/LLM-any%20model%20%2F%20key%20%2F%20endpoint-2563eb)](#works-with-any-model-any-key-any-endpoint)
 [![Offline Mode](https://img.shields.io/badge/offline-supported-64748b)](#quick-start)
 
-<br />
-
-<img src="docs/images/hero-story-light.png" alt="CodeStory light view showing plain-English steps linked by a curved SVG connector to highlighted Go code lines" width="100%" />
-
-*Plain-English intent on the left, syntax-highlighted code on the right, linked bidirectionally by exact line numbers — with deterministic verification and zero generated files cluttering your repo.*
-
 </div>
+
+![CodeStory light view showing plain-English steps linked by a curved SVG connector to highlighted Go code lines](docs/images/hero-story-light.png)
+
+> *Plain-English intent on the left, syntax-highlighted code on the right, linked bidirectionally by exact line numbers — with deterministic verification and zero generated files cluttering your repo.*
 
 ---
 
@@ -40,13 +38,13 @@ CodeStory gives you a third way:
 
 Track what you’ve understood (`✓ Got it`) vs. what’s unclear (`? Needs clarity`). Clicking **`? Needs clarity`** or **`Ask deeper`** opens an inline tutor right inside that step — with 1-click prompts (`Explain simply`, `Line-by-line`, `Concrete example`, `Edge cases`) or your own question grounded in those exact lines.
 
-<img src="docs/images/ask-deeper-dark.png" alt="CodeStory dark mode showing Needs clarity filter, inline Ask deeper AI tutor answer with example and gotcha callout, and curved connector to highlighted lines 32-38" width="100%" />
+![CodeStory dark mode showing Needs clarity filter, inline Ask deeper AI tutor answer with example and gotcha callout, and curved connector to highlighted lines 32-38](docs/images/ask-deeper-dark.png)
 
 ### 2. In-Memory Polyglot Repo Explorer
 
 Point `codestory` at **any directory** to browse Go, TypeScript, Rust, Python, Java, SQL, Terraform, Shell, and more in one unified sidebar — with language filter pills, instant search (`/`), `mtime`-aware RAM caching, and live model/endpoint switching.
 
-<img src="docs/images/repo-explorer.png" alt="CodeStory Repo Explorer browsing Go, SQL, TypeScript, and Rust files in memory" width="100%" />
+![CodeStory Repo Explorer browsing Go, SQL, TypeScript, and Rust files in memory](docs/images/repo-explorer.png)
 
 ---
 
