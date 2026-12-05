@@ -1,11 +1,14 @@
 """Command-line interface for CodeStory.
 
+Works with any current or future LLM provider, API key, or OpenAI-compatible endpoint.
+
 Examples:
     codestory path/to/file.go               # single file, in-memory browser view
     codestory .                             # interactive Repo Explorer (any language)
     codestory app.ts --lines 40:140         # focus on one function/range
     codestory main.rs --offline             # zero-API structural story
-    codestory main.py --model ollama/qwen2.5-coder:7b
+    codestory app.py --model anthropic/claude-sonnet-4-5 --api-key sk-ant-...
+    codestory app.py --model my-local-model --api-base http://localhost:8000/v1
     cat script.sh | codestory - --lang bash # explain stdin
     codestory file.java --json              # machine-readable verified JSON
 """
@@ -17,7 +20,8 @@ import json
 import sys
 from pathlib import Path
 
-from codestory.analyzer import build_story, load_env_files
+from codestory.analyzer import build_story
+from codestory.config import load_env_files, resolve_llm_config
 from codestory.render import render_story_html
 from codestory.server import serve_directory, serve_single
 
@@ -37,10 +41,20 @@ def _parse_lines(spec: str | None) -> tuple[int | None, int | None]:
     return start, end
 
 
+def _parse_headers(items: list[str] | None) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for item in items or []:
+        if ":" not in item:
+            raise ValueError(f"Expected 'Key: Value' for --header, got '{item}'")
+        k, v = item.split(":", 1)
+        headers[k.strip()] = v.strip()
+    return headers
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="codestory",
-        description="Turn any source file or repo (any language) into a verified, interactive plain-English story view — served in memory.",
+        description="Turn any source file or repo (any language, any model) into a verified, interactive plain-English story view — served in memory.",
     )
     ap.add_argument(
         "target",
@@ -48,7 +62,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=".",
         help="Source file, directory (launches Repo Explorer), or '-' for stdin (default: current directory)",
     )
-    ap.add_argument("--model", help="LiteLLM model (e.g. gemini/gemini-3.5-flash-lite, anthropic/claude-sonnet-4-5, openai/gpt-4o-mini, ollama/qwen2.5-coder:7b)")
+    ap.add_argument("--model", help="Any LiteLLM model (e.g. gemini/gemini-3.5-flash-lite, anthropic/claude-sonnet-4-5, openai/gpt-5, ollama/qwen2.5-coder:7b, bedrock/..., azure/...)")
+    ap.add_argument("--api-key", help="Universal API key override (or set CODESTORY_API_KEY / provider env var)")
+    ap.add_argument("--api-base", help="Custom API base URL for any OpenAI-compatible gateway, Azure, vLLM, LM Studio, or Ollama")
+    ap.add_argument("--api-version", help="Optional API version (e.g. for Azure OpenAI)")
+    ap.add_argument("--header", action="append", metavar="KEY:VALUE", help="Extra HTTP header for enterprise gateways (repeatable)")
     ap.add_argument("--offline", action="store_true", help="Zero-API structural & heuristic mode")
     ap.add_argument("--lang", help="Override language detection (e.g. rust, go, sql, typescript)")
     ap.add_argument("--lines", help="Explain a 1-based line range, e.g. 40:140")
@@ -63,6 +81,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
 
+    try:
+        headers = _parse_headers(args.header)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
     # Read from stdin
     if args.target == "-":
         load_env_files()
@@ -72,11 +96,18 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         try:
             start_ln, end_ln = _parse_lines(args.lines)
+            cfg = resolve_llm_config(
+                model=args.model,
+                api_key=args.api_key,
+                api_base=args.api_base,
+                api_version=args.api_version,
+                extra_headers=headers,
+            )
             result = build_story(
                 source,
                 title="stdin",
                 lang_override=args.lang,
-                model_override=args.model,
+                llm_config=cfg,
                 offline=args.offline,
                 start_line=start_ln,
                 end_line=end_ln,
@@ -92,6 +123,14 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     load_env_files(target)
+    cfg = resolve_llm_config(
+        model=args.model,
+        api_key=args.api_key,
+        api_base=args.api_base,
+        api_version=args.api_version,
+        extra_headers=headers,
+        hint_path=target,
+    )
 
     # Directory -> in-memory Repo Explorer
     if target.is_dir():
@@ -100,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         serve_directory(
             target,
-            default_model=args.model,
+            default_config=cfg,
             default_offline=args.offline,
             port=args.port,
             open_browser=not args.no_open,
@@ -116,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
             title=target.name,
             path=target,
             lang_override=args.lang,
-            model_override=args.model,
+            llm_config=cfg,
             offline=args.offline,
             start_line=start_ln,
             end_line=end_ln,

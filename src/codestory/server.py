@@ -13,7 +13,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from codestory.analyzer import StoryResult, build_story, resolve_model
+from codestory.analyzer import StoryResult, build_story
+from codestory.config import LLMConfig, normalize_model, resolve_llm_config
 from codestory.languages import list_source_files
 from codestory.render import render_explorer_html, render_story_html
 
@@ -63,19 +64,21 @@ def serve_single(
 def create_explorer_server(
     root: Path,
     *,
+    default_config: LLMConfig | None = None,
     default_model: str | None = None,
     default_offline: bool = False,
     port: int = 0,
 ) -> ThreadingHTTPServer:
     """Create a ThreadingHTTPServer for browsing and explaining any files under `root` in RAM."""
     root = root.resolve()
-    resolved_default_model = resolve_model(default_model)
-    cache: dict[tuple[str, int, bool, str], StoryResult] = {}
+    base_cfg = default_config or resolve_llm_config(model=default_model, hint_path=root)
+    cache: dict[tuple[str, int, bool, tuple[str, str, str]], StoryResult] = {}
     cache_lock = threading.Lock()
 
     explorer_html = render_explorer_html(
         root_name=root.name,
-        default_model=resolved_default_model,
+        default_model=base_cfg.model,
+        default_api_base=base_cfg.api_base or "",
         default_offline=default_offline,
     ).encode("utf-8")
 
@@ -89,10 +92,34 @@ def create_explorer_server(
             raise FileNotFoundError(f"Not found: {rel_path}")
         return candidate
 
-    def _get_or_build(rel_path: str, *, offline: bool, model: str, refresh: bool) -> tuple[StoryResult, bool]:
+    def _effective_config(model_param: str, api_base_param: str, header_api_key: str | None) -> LLMConfig:
+        eff_base = api_base_param.strip() or base_cfg.api_base
+        raw_model = model_param.strip() or base_cfg.model
+        eff_model = normalize_model(raw_model, has_api_base=bool(eff_base))
+        eff_key = (header_api_key or "").strip() or base_cfg.api_key
+        return LLMConfig(
+            model=eff_model,
+            api_key=eff_key,
+            api_base=eff_base,
+            api_version=base_cfg.api_version,
+            extra_headers=base_cfg.extra_headers,
+            temperature=base_cfg.temperature,
+            max_tokens=base_cfg.max_tokens,
+            chunk_threshold=base_cfg.chunk_threshold,
+            chunk_target=base_cfg.chunk_target,
+        )
+
+    def _get_or_build(
+        rel_path: str,
+        *,
+        offline: bool,
+        cfg: LLMConfig,
+        refresh: bool,
+    ) -> tuple[StoryResult, bool]:
         target = _safe_resolve(rel_path)
         mtime_ns = target.stat().st_mtime_ns
-        key = (rel_path, mtime_ns, offline, "offline" if offline else model)
+        cfg_key = ("offline", "", "") if offline else cfg.cache_key()
+        key = (rel_path, mtime_ns, offline, cfg_key)
         if not refresh:
             with cache_lock:
                 hit = cache.get(key)
@@ -104,19 +131,24 @@ def create_explorer_server(
             text,
             title=target.name,
             path=rel_path,
-            model_override=model,
+            llm_config=cfg,
             offline=offline,
         )
         with cache_lock:
-            # Drop stale versions of the same file
-            stale = [k for k in cache if k[0] == rel_path and k[2] == offline and k[3] == key[3] and k[1] != mtime_ns]
+            stale = [k for k in cache if k[0] == rel_path and k[2] == offline and k[3] == cfg_key and k[1] != mtime_ns]
             for k in stale:
                 del cache[k]
             cache[key] = result
         return result, False
 
     class _ExplorerHandler(BaseHTTPRequestHandler):
-        def _send_bytes(self, content: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK, extra_headers: dict[str, str] | None = None) -> None:
+        def _send_bytes(
+            self,
+            content: bytes,
+            content_type: str,
+            status: HTTPStatus = HTTPStatus.OK,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(content)))
@@ -140,7 +172,14 @@ def create_explorer_server(
 
             if route == "/api/files":
                 files = list_source_files(root)
-                self._send_json({"root": root.name, "files": files, "default_model": resolved_default_model})
+                self._send_json(
+                    {
+                        "root": root.name,
+                        "files": files,
+                        "default_model": base_cfg.model,
+                        "default_api_base": base_cfg.api_base or "",
+                    }
+                )
                 return
 
             if route in ("/api/story", "/api/export"):
@@ -149,10 +188,13 @@ def create_explorer_server(
                     self._send_json({"error": "Missing 'file' query parameter"}, HTTPStatus.BAD_REQUEST)
                     return
                 offline = (qs.get("offline") or ["0"])[0].lower() in ("1", "true", "yes")
-                model = (qs.get("model") or [resolved_default_model])[0].strip() or resolved_default_model
+                model_param = (qs.get("model") or [""])[0]
+                api_base_param = (qs.get("api_base") or [""])[0]
                 refresh = (qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                header_key = self.headers.get("X-CodeStory-API-Key")
+                cfg = _effective_config(model_param, api_base_param, header_key)
                 try:
-                    result, cached = _get_or_build(rel_path, offline=offline, model=model, refresh=refresh)
+                    result, cached = _get_or_build(rel_path, offline=offline, cfg=cfg, refresh=refresh)
                 except PermissionError as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.FORBIDDEN)
                     return
@@ -189,6 +231,7 @@ def create_explorer_server(
 def serve_directory(
     root: Path,
     *,
+    default_config: LLMConfig | None = None,
     default_model: str | None = None,
     default_offline: bool = False,
     port: int = 0,
@@ -197,6 +240,7 @@ def serve_directory(
     """Start the in-memory Repo Explorer web app for `root`."""
     server = create_explorer_server(
         root,
+        default_config=default_config,
         default_model=default_model,
         default_offline=default_offline,
         port=port,

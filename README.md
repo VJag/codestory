@@ -152,24 +152,60 @@ CodeStory ships with dedicated language specs (detection, comment stripping, boi
 
 ---
 
-## Switching Models (Any Provider via LiteLLM)
+## Works with Any Model, Any Key, Any Endpoint (Future-Proof)
 
-Pass `--model` or set `CODESTORY_MODEL`:
+CodeStory has **no hardcoded provider allowlist**. Everything routes cleanly through [LiteLLM](https://docs.litellm.ai/docs/providers) with `drop_params=True`, so any model released today or in the future works with zero code changes.
+
+### 1. Universal flags & environment variables
 
 ```bash
-# Google Gemini (default)
-uv run codestory app.py --model gemini/gemini-3.5-flash-lite
-uv run codestory app.py --model gemini/gemini-2.5-flash
+# Any LiteLLM provider/model + universal key
+uv run codestory app.py --model anthropic/claude-sonnet-4-5 --api-key sk-ant-...
+uv run codestory app.py --model openai/gpt-5 --api-key sk-...
+uv run codestory app.py --model gemini/gemini-3.5-flash-lite --api-key AIza...
 
-# Anthropic Claude
-uv run codestory app.py --model anthropic/claude-sonnet-4-5
+# Any custom OpenAI-compatible server (vLLM, LM Studio, LiteLLM Proxy, internal gateway)
+uv run codestory app.py \
+  --model my-future-model \
+  --api-base https://llm.internal.company/v1 \
+  --api-key my-gateway-token \
+  --header "X-Team: platform"
 
-# OpenAI
-uv run codestory app.py --model openai/gpt-4o-mini
+# Local & private via Ollama (no API key needed)
+uv run codestory app.py --model ollama/qwen2.5-coder:7b --api-base http://localhost:11434
 
-# Local & private via Ollama (no API key required)
-uv run codestory app.py --model ollama/qwen2.5-coder:7b
+# Cloud-native auth (AWS Bedrock IAM, Google Vertex ADC, Azure OpenAI)
+uv run codestory app.py --model bedrock/anthropic.claude-3-7-sonnet-20250219-v1:0
+uv run codestory app.py --model azure/my-deployment --api-base https://my.openai.azure.com --api-version 2024-10-21
 ```
+
+Or set once in `.env` (or `~/.config/codestory/.env`):
+
+```bash
+CODESTORY_MODEL=provider/any-future-model
+CODESTORY_API_KEY=...
+CODESTORY_API_BASE=https://...      # optional
+CODESTORY_API_VERSION=...           # optional
+CODESTORY_EXTRA_HEADERS='{"X-Custom":"value"}'  # optional
+```
+
+> **Auto-detection:** If you don't set `CODESTORY_MODEL`, CodeStory automatically detects whichever standard key is in your environment (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`).
+
+### 2. Optional config file (`.codestory.toml` or `~/.config/codestory/config.toml`)
+
+```toml
+model = "my-future-model"
+api_base = "https://llm.internal.company/v1"
+temperature = 0.2
+max_tokens = 4096
+
+[extra_headers]
+X-Team = "platform"
+```
+
+### 3. Live switching in the Repo Explorer
+
+Click **Key / Base** in the Repo Explorer toolbar to switch models, custom `api_base` URLs, or a session-only API key on the fly (sent via the `X-CodeStory-API-Key` header — never placed in URLs or written to disk).
 
 ---
 
@@ -193,6 +229,7 @@ uv run codestory app.py --model ollama/qwen2.5-coder:7b
 ```text
 codestory/
 ├── src/codestory/
+│   ├── config.py      # Provider-agnostic LLM config (CLI, env, .codestory.toml, auto-detect)
 │   ├── languages.py   # 35+ language specs, comment stripping, side-effect rules, repo walker
 │   ├── analyzer.py    # Multi-provider LiteLLM client, large-file chunking, JSON repair, offline mode
 │   ├── verify.py      # Deterministic range clamping, side-effect audit, coverage metrics

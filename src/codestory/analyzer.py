@@ -1,20 +1,23 @@
-"""LLM & offline story analyzer — multi-provider via LiteLLM, supports any language and file size."""
+"""LLM & offline story analyzer — provider-agnostic via LiteLLM, supports any language and file size."""
 
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from dotenv import load_dotenv
-
+from codestory.config import (
+    DEFAULT_MODEL,
+    LLMConfig,
+    load_env_files,
+    resolve_llm_config,
+    resolve_model,
+)
 from codestory.languages import LanguageSpec, detect_language
 from codestory.verify import validate, verify
 
-DEFAULT_MODEL = "gemini/gemini-3.5-flash-lite"
 CHUNK_THRESHOLD = 450
 CHUNK_TARGET = 350
 
@@ -60,8 +63,16 @@ class StoryResult:
     offline: bool
     elapsed_ms: int
     line_offset: int = 0
+    api_base: str | None = None
 
     def to_payload(self) -> dict:
+        meta = {
+            "model": "offline" if self.offline else self.model,
+            "offline": self.offline,
+            "elapsed_ms": self.elapsed_ms,
+        }
+        if self.api_base and not self.offline:
+            meta["api_base"] = self.api_base
         return {
             "title": self.title,
             "path": self.path,
@@ -69,50 +80,8 @@ class StoryResult:
             "lines": self.lines,
             "line_offset": self.line_offset,
             "story": self.story,
-            "meta": {
-                "model": "offline" if self.offline else self.model,
-                "offline": self.offline,
-                "elapsed_ms": self.elapsed_ms,
-            },
+            "meta": meta,
         }
-
-
-def load_env_files(hint_path: Path | None = None) -> None:
-    """Load .env from target directory, repo parent, cwd, and ~/.config/codestory/.env."""
-    candidates: list[Path] = []
-    if hint_path is not None:
-        base = hint_path if hint_path.is_dir() else hint_path.parent
-        for parent in (base, *base.parents[:4]):
-            candidates.append(parent / ".env")
-    candidates.append(Path.cwd() / ".env")
-    candidates.append(Path.home() / ".config" / "codestory" / ".env")
-
-    seen: set[Path] = set()
-    for candidate in candidates:
-        resolved = candidate.resolve()
-        if resolved not in seen and resolved.is_file():
-            seen.add(resolved)
-            load_dotenv(resolved, override=False)
-
-
-def resolve_model(override: str | None = None) -> str:
-    """Resolve provider-prefixed LiteLLM model string."""
-    raw = (
-        override
-        or os.environ.get("CODESTORY_MODEL")
-        or os.environ.get("GEMINI_MODEL")
-        or DEFAULT_MODEL
-    ).strip()
-    if "/" in raw:
-        return raw
-    low = raw.lower()
-    if low.startswith("claude-"):
-        return f"anthropic/{raw}"
-    if low.startswith(("gpt-", "o1", "o3", "o4")):
-        return f"openai/{raw}"
-    if low.startswith("gemini-"):
-        return f"gemini/{raw}"
-    return f"gemini/{raw}"
 
 
 def number_lines(lines: list[str], *, start_line: int = 1) -> str:
@@ -130,7 +99,6 @@ def _extract_json(raw_text: str) -> dict:
     except json.JSONDecodeError:
         pass
 
-    # Fallback: slice from first '{' to last '}'
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end > start:
@@ -142,26 +110,17 @@ def _extract_json(raw_text: str) -> dict:
     raise json.JSONDecodeError("Could not parse JSON object from model output", text, 0)
 
 
-def _api_key_for_model(model: str) -> str | None:
-    provider = model.split("/", 1)[0].lower() if "/" in model else ""
-    env_map = {
-        "gemini": "GEMINI_API_KEY",
-        "anthropic": "ANTHROPIC_API_KEY",
-        "openai": "OPENAI_API_KEY",
-        "openrouter": "OPENROUTER_API_KEY",
-        "groq": "GROQ_API_KEY",
-        "mistral": "MISTRAL_API_KEY",
-    }
-    env_var = env_map.get(provider)
-    if not env_var:
-        return None
-    key = os.getenv(env_var)
-    if not key:
-        raise RuntimeError(
-            f"Missing {env_var} for model '{model}'. "
-            f"Set {env_var} in .env or environment, pass --model, or run with --offline."
+def _format_llm_error(exc: Exception, cfg: LLMConfig) -> RuntimeError:
+    """Wrap provider/auth errors with a clear, provider-agnostic hint."""
+    name = type(exc).__name__
+    msg = str(exc)
+    if "AuthenticationError" in name or "api_key" in msg.lower() or "api key" in msg.lower():
+        return RuntimeError(
+            f"Authentication failed for model '{cfg.model}': {msg}\n"
+            "Tip: set CODESTORY_API_KEY (or your provider's key like GEMINI_API_KEY / OPENAI_API_KEY / "
+            "ANTHROPIC_API_KEY), pass --api-key / --api-base, or use --offline."
         )
-    return key
+    return RuntimeError(f"LLM call failed for '{cfg.model}' ({name}): {msg}")
 
 
 def _call_llm(
@@ -169,36 +128,42 @@ def _call_llm(
     lines: list[str],
     lang: LanguageSpec,
     *,
-    model: str,
+    cfg: LLMConfig,
     start_line: int = 1,
     chunk_note: str = "",
 ) -> dict:
     import litellm
 
+    # Future-proof: automatically drop unsupported params (e.g. temperature on reasoning models)
     litellm.drop_params = True
-    api_key = _api_key_for_model(model)
 
     header = f"File: {title} (Language: {lang.name})"
     if chunk_note:
         header += f" — {chunk_note}"
     user_msg = f"{header}\n\n{number_lines(lines, start_line=start_line)}"
 
-    kwargs: dict = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_msg},
-        ],
-        "max_tokens": 4096,
-        "temperature": 0.2,
-    }
-    if api_key:
-        kwargs["api_key"] = api_key
+    kwargs = cfg.to_completion_kwargs()
+    kwargs["messages"] = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user_msg},
+    ]
 
     last_err: Exception | None = None
     for attempt in range(2):
-        resp = litellm.completion(**kwargs)
-        raw = (resp.choices[0].message.content or "").strip()
+        try:
+            resp = litellm.completion(**kwargs)
+        except Exception as exc:
+            raise _format_llm_error(exc, cfg) from exc
+
+        content = resp.choices[0].message.content
+        if isinstance(content, list):
+            raw = "".join(
+                part.get("text", "") if isinstance(part, dict) else str(part)
+                for part in content
+            ).strip()
+        else:
+            raw = (content or "").strip()
+
         try:
             return _extract_json(raw)
         except json.JSONDecodeError as exc:
@@ -208,7 +173,7 @@ def _call_llm(
                     {"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": user_msg + "\n\nIMPORTANT: Return ONLY strict valid JSON."},
                 ]
-    raise RuntimeError(f"Model returned invalid JSON twice: {last_err}") from last_err
+    raise RuntimeError(f"Model '{cfg.model}' returned invalid JSON twice: {last_err}") from last_err
 
 
 def _split_chunks(lines: list[str], *, start_line: int = 1, target: int = CHUNK_TARGET) -> list[tuple[int, list[str]]]:
@@ -219,7 +184,6 @@ def _split_chunks(lines: list[str], *, start_line: int = 1, target: int = CHUNK_
     while idx < n:
         end = min(n, idx + target)
         if end < n:
-            # Look backward up to 60 lines for a blank line boundary
             split_at = end
             for probe in range(end, max(idx + 120, end - 60), -1):
                 if not lines[probe - 1].strip():
@@ -264,7 +228,6 @@ def offline_story(lines: list[str], lang: LanguageSpec, *, start_line: int = 1) 
             block_start = rel_i
         elif not line.strip() and block_start is not None:
             block_lines = lines[block_start:rel_i]
-            # Skip pure boilerplate blocks in offline mode
             meaningful = [ln for ln in block_lines if not lang.is_boilerplate_line(ln.strip())]
             if meaningful:
                 block_text = "\n".join(block_lines)
@@ -292,18 +255,22 @@ def build_story(
     title: str = "stdin",
     path: Path | str | None = None,
     lang_override: str | None = None,
+    llm_config: LLMConfig | None = None,
     model_override: str | None = None,
+    api_key: str | None = None,
+    api_base: str | None = None,
+    api_version: str | None = None,
+    extra_headers: dict[str, str] | None = None,
     offline: bool = False,
     start_line: int | None = None,
     end_line: int | None = None,
 ) -> StoryResult:
-    """Analyze source code (any language, any size) and return a verified StoryResult."""
+    """Analyze source code (any language, any size, any model) and return a verified StoryResult."""
     t0 = time.perf_counter()
     all_lines = source_text.splitlines()
     first_line = all_lines[0] if all_lines else ""
     lang = detect_language(path or title, override=lang_override, first_line=first_line)
 
-    # Optional line range slice (1-based inclusive)
     lo = max(1, start_line or 1)
     hi = min(len(all_lines), end_line or len(all_lines))
     if lo > hi and all_lines:
@@ -311,14 +278,23 @@ def build_story(
 
     sliced_lines = all_lines[lo - 1 : hi] if all_lines else []
     line_offset = lo - 1
-    model = resolve_model(model_override)
+
+    hint = Path(path) if path is not None else None
+    cfg = llm_config or resolve_llm_config(
+        model=model_override,
+        api_key=api_key,
+        api_base=api_base,
+        api_version=api_version,
+        extra_headers=extra_headers,
+        hint_path=hint,
+    )
 
     if offline:
         raw_story = offline_story(sliced_lines, lang, start_line=lo)
-    elif len(sliced_lines) <= CHUNK_THRESHOLD:
-        raw_story = _call_llm(title, sliced_lines, lang, model=model, start_line=lo)
+    elif len(sliced_lines) <= cfg.chunk_threshold:
+        raw_story = _call_llm(title, sliced_lines, lang, cfg=cfg, start_line=lo)
     else:
-        chunks = _split_chunks(sliced_lines, start_line=lo)
+        chunks = _split_chunks(sliced_lines, start_line=lo, target=cfg.chunk_target)
         merged_steps: list[dict] = []
         summaries: list[str] = []
         example_run: list[str] = []
@@ -326,7 +302,7 @@ def build_story(
         for idx, (chunk_start, chunk_lines) in enumerate(chunks, start=1):
             chunk_end = chunk_start + len(chunk_lines) - 1
             note = f"Part {idx}/{total_chunks} (lines {chunk_start}–{chunk_end})"
-            part = _call_llm(title, chunk_lines, lang, model=model, start_line=chunk_start, chunk_note=note)
+            part = _call_llm(title, chunk_lines, lang, cfg=cfg, start_line=chunk_start, chunk_note=note)
             if part.get("summary"):
                 summaries.append(str(part["summary"]).strip())
             merged_steps.extend(part.get("steps") or [])
@@ -348,8 +324,24 @@ def build_story(
         language=lang,
         lines=sliced_lines,
         story=verified,
-        model=model,
+        model=cfg.model,
         offline=offline,
         elapsed_ms=elapsed_ms,
         line_offset=line_offset,
+        api_base=cfg.api_base,
     )
+
+
+__all__ = [
+    "CHUNK_TARGET",
+    "CHUNK_THRESHOLD",
+    "DEFAULT_MODEL",
+    "LLMConfig",
+    "StoryResult",
+    "build_story",
+    "load_env_files",
+    "number_lines",
+    "offline_story",
+    "resolve_llm_config",
+    "resolve_model",
+]

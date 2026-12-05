@@ -727,10 +727,17 @@ document.addEventListener("keydown", (e) => {{
 </html>"""
 
 
-def render_explorer_html(*, root_name: str, default_model: str, default_offline: bool) -> str:
+def render_explorer_html(
+    *,
+    root_name: str,
+    default_model: str,
+    default_offline: bool,
+    default_api_base: str = "",
+) -> str:
     """Render the in-memory Repo Explorer SPA (browse any language files, explain on click)."""
     root_esc = html_lib.escape(root_name)
     model_esc = html_lib.escape(default_model)
+    base_esc = html_lib.escape(default_api_base)
     offline_checked = "checked" if default_offline else ""
 
     explorer_css = """
@@ -803,6 +810,26 @@ def render_explorer_html(*, root_name: str, default_model: str, default_offline:
   font-size: 12.5px;
   width: 210px;
 }
+.endpoint-bar {
+  display: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 20px;
+  background: var(--panel-alt);
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+}
+.endpoint-bar.open { display: flex; }
+.endpoint-bar input {
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  font-size: 12.5px;
+  width: 240px;
+}
+.endpoint-note { color: var(--mute); font-size: 12px; }
 .chk-label { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--mute); cursor: pointer; }
 .spinner {
   display: inline-block; width: 14px; height: 14px;
@@ -829,7 +856,8 @@ def render_explorer_html(*, root_name: str, default_model: str, default_offline:
     <div class="badges" id="exp-badges"></div>
   </div>
   <div class="actions">
-    <input class="model-input" id="exp-model" value="{model_esc}" title="LiteLLM model (e.g. gemini/gemini-3.5-flash-lite, anthropic/claude-sonnet-4-5, ollama/qwen2.5-coder:7b)">
+    <input class="model-input" id="exp-model" value="{model_esc}" title="Any LiteLLM model (e.g. gemini/gemini-3.5-flash-lite, anthropic/claude-sonnet-4-5, openai/gpt-5, ollama/qwen2.5-coder:7b)">
+    <button type="button" class="btn" id="btn-endpoint" title="Optional custom API base URL & session API key">Key / Base</button>
     <label class="chk-label"><input type="checkbox" id="exp-offline" {offline_checked}> Offline</label>
     <button type="button" class="btn" id="btn-refresh" title="Regenerate bypassing in-memory cache">Regenerate</button>
     <button type="button" class="btn" id="btn-copy">Copy MD</button>
@@ -837,6 +865,11 @@ def render_explorer_html(*, root_name: str, default_model: str, default_offline:
     <button type="button" class="btn" id="btn-theme">Theme</button>
   </div>
 </header>
+<div class="endpoint-bar" id="endpoint-bar">
+  <label>API Base <input id="exp-base" value="{base_esc}" placeholder="https://api.example.com/v1 or http://localhost:11434"></label>
+  <label>API Key <input id="exp-key" type="password" placeholder="Optional override (kept in memory only)" autocomplete="off"></label>
+  <span class="endpoint-note">Leave blank to use your .env / provider credentials. Sent via header, never saved to disk.</span>
+</div>
 
 <div class="explorer-layout">
   <aside class="sidebar">
@@ -862,6 +895,9 @@ let currentCtrl = null;
 const titleEl = document.getElementById("exp-title");
 const badgesEl = document.getElementById("exp-badges");
 const modelEl = document.getElementById("exp-model");
+const baseEl = document.getElementById("exp-base");
+const keyEl = document.getElementById("exp-key");
+const endpointBarEl = document.getElementById("endpoint-bar");
 const offlineEl = document.getElementById("exp-offline");
 const searchEl = document.getElementById("file-search");
 const listEl = document.getElementById("file-list");
@@ -869,6 +905,9 @@ const langPillsEl = document.getElementById("lang-pills");
 const mountEl = document.getElementById("mount");
 
 document.getElementById("btn-theme").addEventListener("click", toggleTheme);
+document.getElementById("btn-endpoint").addEventListener("click", () => {{
+  endpointBarEl.classList.toggle("open");
+}});
 
 function renderFileList() {{
   const q = searchEl.value.trim().toLowerCase();
@@ -907,6 +946,13 @@ function renderLangPills() {{
   }});
 }}
 
+function requestHeaders() {{
+  const h = {{}};
+  const k = keyEl.value.trim();
+  if (k) h["X-CodeStory-API-Key"] = k;
+  return h;
+}}
+
 async function openFile(relPath, refresh) {{
   currentFile = relPath;
   renderFileList();
@@ -918,10 +964,11 @@ async function openFile(relPath, refresh) {{
     file: relPath,
     offline: offlineEl.checked ? "1" : "0",
     model: modelEl.value.trim(),
+    api_base: baseEl.value.trim(),
     refresh: refresh ? "1" : "0",
   }});
   try {{
-    const resp = await fetch("/api/story?" + params.toString());
+    const resp = await fetch("/api/story?" + params.toString(), {{ headers: requestHeaders() }});
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || "Request failed");
     currentData = data;
@@ -958,14 +1005,22 @@ document.getElementById("btn-copy").addEventListener("click", async (e) => {{
   b.textContent = "Copied!";
   setTimeout(() => b.textContent = orig, 1400);
 }});
-document.getElementById("btn-export").addEventListener("click", () => {{
+document.getElementById("btn-export").addEventListener("click", async () => {{
   if (!currentFile) return;
   const params = new URLSearchParams({{
     file: currentFile,
     offline: offlineEl.checked ? "1" : "0",
     model: modelEl.value.trim(),
+    api_base: baseEl.value.trim(),
   }});
-  window.location.href = "/api/export?" + params.toString();
+  const resp = await fetch("/api/export?" + params.toString(), {{ headers: requestHeaders() }});
+  if (!resp.ok) return;
+  const blob = await resp.blob();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = currentFile.split("/").pop() + ".story.html";
+  a.click();
+  URL.revokeObjectURL(a.href);
 }});
 
 searchEl.addEventListener("input", renderFileList);
