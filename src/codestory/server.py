@@ -1,5 +1,6 @@
 """In-memory HTTP server for single-file stories and dynamic multi-language repo explorer.
 
+Supports live interactive follow-up explanations (`POST /api/explain`) in BOTH modes.
 Nothing is written to disk unless the user explicitly exports.
 """
 
@@ -13,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from codestory.analyzer import StoryResult, build_story
+from codestory.analyzer import StoryResult, build_story, explain_step
 from codestory.config import LLMConfig, normalize_model, resolve_llm_config
 from codestory.languages import list_source_files
 from codestory.render import render_explorer_html, render_story_html
@@ -35,28 +36,105 @@ def _run_server(server: ThreadingHTTPServer, url: str, *, open_browser: bool, la
         server.server_close()
 
 
-def serve_single(
+def _read_json_body(handler: BaseHTTPRequestHandler) -> dict:
+    length = int(handler.headers.get("Content-Length") or "0")
+    raw = handler.rfile.read(min(length, 1_000_000)) if length > 0 else b"{}"
+    parsed = json.loads(raw.decode("utf-8", errors="replace"))
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def create_single_server(
     html: str,
     *,
+    result: StoryResult | None = None,
+    source_text: str | None = None,
+    llm_config: LLMConfig | None = None,
     port: int = 0,
-    open_browser: bool = True,
-) -> None:
-    """Serve a single self-contained story HTML page from RAM."""
+) -> ThreadingHTTPServer:
+    """Create a ThreadingHTTPServer for a single story page + live /api/explain endpoint."""
     body = html.encode("utf-8")
+    raw_source = source_text if source_text is not None else ("\n".join(result.lines) if result else "")
+    base_cfg = llm_config or resolve_llm_config()
 
     class _SingleHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
+        def _send_bytes(self, content: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(content)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(content)
+
+        def _send_json(self, obj: dict, status: HTTPStatus = HTTPStatus.OK) -> None:
+            self._send_bytes(json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8", status=status)
+
+        def do_GET(self) -> None:
+            self._send_bytes(body, "text/html; charset=utf-8")
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path != "/api/explain":
+                self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+                return
+            if not raw_source:
+                self._send_json({"error": "Source unavailable for follow-up explanation"}, HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                req = _read_json_body(self)
+                step_text = str(req.get("step_text") or "").strip()
+                line_ranges = req.get("lines") or []
+                question = str(req.get("question") or "").strip() or "Explain this part more simply."
+                offline = bool(req.get("offline", result.offline if result else False))
+                header_key = (self.headers.get("X-CodeStory-API-Key") or "").strip() or base_cfg.api_key
+                model_param = str(req.get("model") or "").strip() or base_cfg.model
+                base_param = str(req.get("api_base") or "").strip() or base_cfg.api_base
+                eff_cfg = LLMConfig(
+                    model=normalize_model(model_param, has_api_base=bool(base_param)),
+                    api_key=header_key,
+                    api_base=base_param,
+                    api_version=base_cfg.api_version,
+                    extra_headers=base_cfg.extra_headers,
+                    temperature=base_cfg.temperature,
+                    max_tokens=base_cfg.max_tokens,
+                )
+                ans = explain_step(
+                    raw_source,
+                    title=result.title if result else "file",
+                    path=result.path if result else None,
+                    lang_override=result.language.id if result else None,
+                    step_text=step_text,
+                    line_ranges=line_ranges,
+                    question=question,
+                    llm_config=eff_cfg,
+                    offline=offline,
+                )
+                self._send_json(ans)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
         def log_message(self, *_args: object) -> None:
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), _SingleHandler)
+    return ThreadingHTTPServer(("127.0.0.1", port), _SingleHandler)
+
+
+def serve_single(
+    html: str,
+    *,
+    result: StoryResult | None = None,
+    source_text: str | None = None,
+    llm_config: LLMConfig | None = None,
+    port: int = 0,
+    open_browser: bool = True,
+) -> None:
+    """Serve a single self-contained story HTML page + live follow-up Q&A from RAM."""
+    server = create_single_server(
+        html,
+        result=result,
+        source_text=source_text,
+        llm_config=llm_config,
+        port=port,
+    )
     host, actual_port = server.server_address
     _run_server(server, f"http://{host}:{actual_port}/", open_browser=open_browser, label="CodeStory")
 
@@ -221,6 +299,43 @@ def create_explorer_server(
                 return
 
             self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path != "/api/explain":
+                self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+                return
+            try:
+                req = _read_json_body(self)
+                rel_path = str(req.get("file") or "").strip()
+                if not rel_path:
+                    self._send_json({"error": "Missing 'file'"}, HTTPStatus.BAD_REQUEST)
+                    return
+                target = _safe_resolve(rel_path)
+                text = target.read_text(encoding="utf-8", errors="replace")
+                offline = bool(req.get("offline", False))
+                cfg = _effective_config(
+                    str(req.get("model") or ""),
+                    str(req.get("api_base") or ""),
+                    self.headers.get("X-CodeStory-API-Key"),
+                )
+                ans = explain_step(
+                    text,
+                    title=target.name,
+                    path=rel_path,
+                    step_text=str(req.get("step_text") or "").strip(),
+                    line_ranges=req.get("lines") or [],
+                    question=str(req.get("question") or "").strip() or "Explain this part more simply.",
+                    llm_config=cfg,
+                    offline=offline,
+                )
+                self._send_json(ans)
+            except PermissionError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.FORBIDDEN)
+            except FileNotFoundError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
         def log_message(self, *_args: object) -> None:
             return

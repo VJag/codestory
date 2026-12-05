@@ -332,6 +332,142 @@ def build_story(
     )
 
 
+EXPLAIN_PROMPT = """You are a patient, crystal-clear senior engineer tutoring a developer on a specific slice of code.
+Respond ONLY with a valid JSON object (no markdown fences, no extra prose):
+
+{
+  "answer": "clear, intuitive explanation directly answering the user's question in 2-5 concise sentences",
+  "line_by_line": ["L12: what this line actually does and why", "L13: ..."],
+  "example": "optional short concrete input -> output walkthrough with real numbers/values",
+  "gotcha": "optional important edge case, pitfall, or subtle behavior to watch out for"
+}
+
+Rules:
+- Ground every claim in the numbered source lines provided.
+- Explain WHY and HOW the data flows, not just syntax keywords.
+- Keep it crisp, scannable, and beginner-friendly without dumbing down domain terms.
+- Omit or leave empty any optional field if not genuinely helpful."""
+
+
+def _offline_explain(
+    lines: list[str],
+    lang: LanguageSpec,
+    *,
+    start_line: int,
+    step_text: str,
+    question: str,
+) -> dict:
+    """Deterministic local breakdown when running in --offline mode."""
+    line_notes: list[str] = []
+    side_re = lang.side_effect_re
+    found_effects: list[str] = []
+    for idx, raw in enumerate(lines, start=start_line):
+        stripped = raw.strip()
+        if not stripped or lang.is_boilerplate_line(stripped):
+            continue
+        scannable = lang.strip_line_comment(raw)
+        has_effect = bool(side_re.search(scannable))
+        if has_effect:
+            found_effects.append(f"L{idx}")
+        role = "performs I/O or mutates state" if has_effect else "executes logic/assignment"
+        snippet = re.sub(r"\s+", " ", stripped)[:64]
+        line_notes.append(f"L{idx}: {role} — `{snippet}`")
+
+    gotcha = (
+        f"Lines {', '.join(found_effects)} touch external I/O, logging, or mutable state."
+        if found_effects
+        else "Run without Offline mode to get full AI-powered Q&A for custom questions."
+    )
+    return {
+        "answer": (
+            f"Offline breakdown for \"{step_text}\" (asked: \"{question}\"): "
+            f"this block spans {len(lines)} line(s) of {lang.name} starting at L{start_line}. "
+            "Disable Offline mode for deep natural-language tutoring."
+        ),
+        "line_by_line": line_notes[:12],
+        "example": "",
+        "gotcha": gotcha,
+    }
+
+
+def explain_step(
+    source_text: str,
+    *,
+    title: str,
+    step_text: str,
+    line_ranges: list[list[int]],
+    question: str = "Explain this part more simply and walk through what happens step by step.",
+    path: Path | str | None = None,
+    lang_override: str | None = None,
+    llm_config: LLMConfig | None = None,
+    offline: bool = False,
+) -> dict:
+    """Provide a deeper explanation for a specific step / line range in a file."""
+    t0 = time.perf_counter()
+    all_lines = source_text.splitlines()
+    first_line = all_lines[0] if all_lines else ""
+    lang = detect_language(path or title, override=lang_override, first_line=first_line)
+
+    # Extract focused lines + small surrounding context window
+    flat = [ln for pair in line_ranges for ln in pair] if line_ranges else [1, min(len(all_lines), 20)]
+    lo = max(1, min(flat))
+    hi = min(len(all_lines), max(flat))
+    focus_lines = all_lines[lo - 1 : hi] if all_lines else []
+
+    ctx_lo = max(1, lo - 15)
+    ctx_hi = min(len(all_lines), hi + 15)
+    context_lines = all_lines[ctx_lo - 1 : ctx_hi] if all_lines else []
+
+    hint = Path(path) if path is not None else None
+    cfg = llm_config or resolve_llm_config(hint_path=hint)
+
+    if offline:
+        data = _offline_explain(focus_lines, lang, start_line=lo, step_text=step_text, question=question)
+    else:
+        import litellm
+
+        litellm.drop_params = True
+        range_label = ", ".join(f"L{a}–L{b}" if a != b else f"L{a}" for a, b in (line_ranges or [[lo, hi]]))
+        user_msg = (
+            f"File: {title} (Language: {lang.name})\n"
+            f"Target step ({range_label}): {step_text}\n"
+            f"User question: {question}\n\n"
+            f"--- Surrounding code context (lines {ctx_lo}–{ctx_hi}) ---\n"
+            f"{number_lines(context_lines, start_line=ctx_lo)}\n\n"
+            f"--- Focused lines ({range_label}) ---\n"
+            f"{number_lines(focus_lines, start_line=lo)}"
+        )
+        kwargs = cfg.to_completion_kwargs()
+        kwargs["messages"] = [
+            {"role": "system", "content": EXPLAIN_PROMPT},
+            {"role": "user", "content": user_msg},
+        ]
+        try:
+            resp = litellm.completion(**kwargs)
+        except Exception as exc:
+            raise _format_llm_error(exc, cfg) from exc
+
+        content = resp.choices[0].message.content
+        raw = (
+            "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content).strip()
+            if isinstance(content, list)
+            else (content or "").strip()
+        )
+        try:
+            data = _extract_json(raw)
+        except json.JSONDecodeError:
+            data = {"answer": raw, "line_by_line": [], "example": "", "gotcha": ""}
+
+    return {
+        "answer": str(data.get("answer") or "").strip(),
+        "line_by_line": [str(x).strip() for x in (data.get("line_by_line") or []) if str(x).strip()][:16],
+        "example": str(data.get("example") or "").strip(),
+        "gotcha": str(data.get("gotcha") or "").strip(),
+        "model": "offline" if offline else cfg.model,
+        "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+    }
+
+
 __all__ = [
     "CHUNK_TARGET",
     "CHUNK_THRESHOLD",
@@ -339,6 +475,7 @@ __all__ = [
     "LLMConfig",
     "StoryResult",
     "build_story",
+    "explain_step",
     "load_env_files",
     "number_lines",
     "offline_story",

@@ -115,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
-        return _finish_single(result, args)
+        return _finish_single(result, source, cfg, args)
 
     target = Path(args.target)
     if not target.exists():
@@ -164,10 +164,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    return _finish_single(result, args)
+    return _finish_single(result, source, cfg, args)
 
 
-def _finish_single(result, args: argparse.Namespace) -> int:
+def _finish_single(result, source_text: str, cfg, args: argparse.Namespace) -> int:
     if args.as_json:
         print(json.dumps(result.to_payload(), indent=2))
         return 0
@@ -190,7 +190,14 @@ def _finish_single(result, args: argparse.Namespace) -> int:
         if args.no_open:
             return 0
 
-    serve_single(html, port=args.port, open_browser=not args.no_open)
+    serve_single(
+        html,
+        result=result,
+        source_text=source_text,
+        llm_config=cfg,
+        port=args.port,
+        open_browser=not args.no_open,
+    )
     return 0
 
 

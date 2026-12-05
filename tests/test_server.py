@@ -3,7 +3,9 @@ import threading
 import urllib.request
 from pathlib import Path
 
-from codestory.server import create_explorer_server
+from codestory.analyzer import build_story
+from codestory.render import render_story_html
+from codestory.server import create_explorer_server, create_single_server
 
 
 def test_explorer_server_lists_and_builds_in_memory(tmp_path: Path):
@@ -41,6 +43,60 @@ def test_explorer_server_lists_and_builds_in_memory(tmp_path: Path):
         exported = urllib.request.urlopen(f"{base}/api/export?file=calc.ts&offline=1").read().decode()
         assert "<!doctype html>" in exported.lower()
         assert not list(tmp_path.glob("*.story.html"))
+
+        # 5. Live follow-up explanation endpoint (POST /api/explain) works in explorer mode
+        req = urllib.request.Request(
+            f"{base}/api/explain",
+            data=json.dumps(
+                {
+                    "file": "hello.go",
+                    "step_text": "Prints greeting",
+                    "lines": [[5, 7]],
+                    "question": "Explain line by line",
+                    "offline": True,
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        explained = json.loads(urllib.request.urlopen(req).read().decode())
+        assert explained["answer"]
+        assert explained["line_by_line"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_single_server_supports_live_explain():
+    src = "def double(x):\n    return x * 2\n"
+    res = build_story(src, title="math.py", path="math.py", offline=True)
+    html = render_story_html(res)
+    server = create_single_server(html, result=res, source_text=src, port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        page = urllib.request.urlopen(f"{base}/").read().decode()
+        assert "JetBrains Mono" in page
+        assert "Needs clarity" in page
+
+        req = urllib.request.Request(
+            f"{base}/api/explain",
+            data=json.dumps(
+                {
+                    "step_text": "Doubles x",
+                    "lines": [[1, 2]],
+                    "question": "Give a simple explanation",
+                    "offline": True,
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        ans = json.loads(urllib.request.urlopen(req).read().decode())
+        assert "Offline breakdown" in ans["answer"]
+        assert ans["line_by_line"]
     finally:
         server.shutdown()
         server.server_close()

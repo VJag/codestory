@@ -209,18 +209,25 @@ Click **Key / Base** in the Repo Explorer toolbar to switch models, custom `api_
 
 ---
 
-## Interactive Controls
+## Interactive Controls & Comprehension Mode
+
+- **Editorial Typography & Nice Lines:** Uses **Plus Jakarta Sans** + **JetBrains Mono** (with offline system fallbacks), color-coded semantic gutter rails on every code line, an active **SVG curved Bezier connector** linking each step to its exact code lines, **Focus dimming**, **Wrap**, **A- / A+** font sizing, and one-click **Copy lines**.
+- **Mark Understanding (`✓ Got it` / `? Needs clarity`):** Track which parts of a file you understand with a live **Understanding Progress Bar** (saved per file in `localStorage`) and filter by `All`, `Unreviewed`, `Needs clarity`, or `Got it`.
+- **Ask for More Explanation:** Click **`? Needs clarity`** or **`Ask deeper`** on any step to open an inline tutor with 1-click presets (`Explain simply`, `Line-by-line`, `Concrete example`, `Edge cases`) or ask your own follow-up question live via `POST /api/explain` (works in both single-file and Repo Explorer modes!).
 
 | Action | Shortcut / UI |
 |--------|---------------|
 | Next / previous step | `j` / `k` or `↓` / `↑` |
+| Mark current step **Got it** & advance | `g` |
+| Mark **Needs clarity** & open **Ask deeper** | `c` |
+| Toggle **Focus dimming** on code pane | `f` |
 | Jump from code line → explaining step | Click any line in the code pane |
 | Jump to uncovered line | Click any `L<n>` chip in **Uncovered meaningful lines** |
-| Filter steps by tag | Click tag pills (`check`, `math`, `rule`, `changes data`, `glue`) |
-| Reset filter | `Esc` |
+| Filter steps by comprehension or tag | Click status or tag pills |
+| Reset filters | `Esc` |
 | Focus file search (Explorer mode) | `/` |
 | Toggle dark / light theme | `t` or **Theme** button |
-| Export walkthrough | **Copy Markdown** or **Download HTML** (in-browser, no server writes) |
+| Export walkthrough | **Copy Markdown** (includes Got it / Needs clarity marks) or **Download HTML** |
 
 ---
 
